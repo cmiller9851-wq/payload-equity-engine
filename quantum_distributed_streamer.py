@@ -14,6 +14,7 @@ from typing import Dict, Any
 DB_CONNECTION_STRING = os.environ.get("DATABASE_URL")
 SHARED_SECRET = os.environ.get("ENV_HMAC_SIGNING_KEY")
 TARGET_PORT = int(os.environ.get("INFRA_STREAM_PORT", "7790"))
+MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB frame cap
 
 class QuantumDistributedStreamer:
     def __init__(self):
@@ -32,7 +33,6 @@ class QuantumDistributedStreamer:
             "peer": peer,
             "payload_hash": payload_hash,
             "cra_manifest_status": "CRA_PROTOCOL_v2.1_DISTRIBUTED_ANCHOR",
-            "storage_target_string": DB_CONNECTION_STRING
         }
         sys.stdout.write(json.dumps(audit_payload) + "\n")
         sys.stdout.flush()
@@ -58,6 +58,8 @@ class QuantumDistributedStreamer:
         if not raw_msglen:
             return None
         msglen = struct.unpack('!I', raw_msglen)[0]
+        if msglen > MAX_FRAME_BYTES:
+            raise ValueError(f"frame {msglen} bytes exceeds {MAX_FRAME_BYTES} cap")
         return self._recv_exact_bytes(sock, msglen)
 
     def stream_package_to_remote(self, host: str, port: int, headers: Dict[str, str], payload: str, timeout: float = 15.0) -> Dict[str, Any]:
@@ -118,7 +120,7 @@ class QuantumDistributedStreamer:
         finally:
             client_sock.close()
 
-    def launch_ingress_node(self, interface: str = "0.0.0.0", port: int = 7790, verify_sig: bool = False, anchor_enabled: bool = False) -> None:
+    def launch_ingress_node(self, interface: str = "127.0.0.1", port: int = 7790, verify_sig: bool = True, anchor_enabled: bool = False) -> None:
         """Binds the execution runtime directly to network interfaces for horizontal cloud exposure."""
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -152,9 +154,9 @@ if __name__ == "__main__":
     subparsers = parser.add_subparsers(dest="action", required=True)
 
     rx = subparsers.add_parser("ingress")
-    rx.add_argument("--interface", type=str, default="0.0.0.0")
+    rx.add_argument("--interface", type=str, default="127.0.0.1")
     rx.add_argument("--port", type=int, default=7790)
-    rx.add_argument("--verify", action="store_true")
+    rx.add_argument("--no-verify", action="store_true", help="explicit opt-out of HMAC verification")
     rx.add_argument("--anchor", action="store_true")
 
     tx = subparsers.add_parser("egress")
@@ -166,7 +168,7 @@ if __name__ == "__main__":
     streamer = QuantumDistributedStreamer()
 
     if args.action == "ingress":
-        streamer.launch_ingress_node(interface=args.interface, port=args.port, verify_sig=args.verify, anchor_enabled=args.anchor)
+        streamer.launch_ingress_node(interface=args.interface, port=args.port, verify_sig=not args.no_verify, anchor_enabled=args.anchor)
     elif args.action == "egress":
         stamped_sig = hmac.new(streamer.secret_bytes, msg=args.payload.encode('utf-8'), digestmod=hashlib.sha256).hexdigest()
         transmission_headers = {"X-Payload-Signature-SHA256": stamped_sig}
