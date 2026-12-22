@@ -15,6 +15,49 @@ DB_CONNECTION_STRING = os.environ.get("DATABASE_URL")
 SHARED_SECRET = os.environ.get("ENV_HMAC_SIGNING_KEY")
 TARGET_PORT = int(os.environ.get("INFRA_STREAM_PORT", "7790"))
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB frame cap
+# Signature verification is ON by default. The only ways to disable it are
+# the explicit CLI flag --no-verify or this clearly named env opt-out set
+# to an affirmative value ("1", "true", or "yes"). Any other value (or an
+# unset variable) keeps verification enforced (fail closed).
+ALLOW_UNVERIFIED_SIGNATURES_ENV = "QUANTUM_STREAMER_ALLOW_UNVERIFIED_SIGNATURES"
+_ENV_TRUE_VALUES = frozenset({"1", "true", "yes"})
+
+
+def env_allows_unverified_signatures(env=None) -> bool:
+    """True only if the explicit env opt-out is affirmatively set."""
+    source = os.environ if env is None else env
+    return source.get(ALLOW_UNVERIFIED_SIGNATURES_ENV, "").strip().lower() in _ENV_TRUE_VALUES
+
+
+def resolve_verify_sig(no_verify_flag: bool = False, env=None) -> bool:
+    """Verification defaults True; disabling requires an explicit opt-out."""
+    return not (no_verify_flag or env_allows_unverified_signatures(env))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Distributed Quantum Data Transport Layer")
+    subparsers = parser.add_subparsers(dest="action", required=True)
+
+    rx = subparsers.add_parser("ingress")
+    rx.add_argument("--interface", type=str, default="127.0.0.1")
+    rx.add_argument("--port", type=int, default=7790)
+    rx.add_argument(
+        "--no-verify",
+        action="store_true",
+        default=False,
+        help=(
+            "explicit opt-out of HMAC signature verification "
+            f"(verification is on by default; {ALLOW_UNVERIFIED_SIGNATURES_ENV}=1 "
+            "is the equivalent env opt-out)"
+        ),
+    )
+    rx.add_argument("--anchor", action="store_true")
+
+    tx = subparsers.add_parser("egress")
+    tx.add_argument("--target-host", type=str, required=True)
+    tx.add_argument("--port", type=int, default=7790)
+    tx.add_argument("--payload", type=str, required=True)
+    return parser
 
 class QuantumDistributedStreamer:
     def __init__(self):
@@ -86,7 +129,7 @@ class QuantumDistributedStreamer:
                 "remote_ack": ack_data
             }
 
-    def _process_stream_client(self, client_sock: socket.socket, addr: tuple, verify_sig: bool, anchor_enabled: bool) -> None:
+    def _process_stream_client(self, client_sock: socket.socket, addr: tuple, verify_sig: bool = True, anchor_enabled: bool = False) -> None:
         """Thread-isolated stream boundary evaluator."""
         peer_identity = f"{addr[0]}:{addr[1]}"
         try:
@@ -150,25 +193,19 @@ class QuantumDistributedStreamer:
             server.close()
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Distributed Quantum Data Transport Layer")
-    subparsers = parser.add_subparsers(dest="action", required=True)
-
-    rx = subparsers.add_parser("ingress")
-    rx.add_argument("--interface", type=str, default="127.0.0.1")
-    rx.add_argument("--port", type=int, default=7790)
-    rx.add_argument("--no-verify", action="store_true", help="explicit opt-out of HMAC verification")
-    rx.add_argument("--anchor", action="store_true")
-
-    tx = subparsers.add_parser("egress")
-    tx.add_argument("--target-host", type=str, required=True)
-    tx.add_argument("--port", type=int, default=7790)
-    tx.add_argument("--payload", type=str, required=True)
-
-    args = parser.parse_args()
+    args = build_parser().parse_args()
     streamer = QuantumDistributedStreamer()
 
     if args.action == "ingress":
-        streamer.launch_ingress_node(interface=args.interface, port=args.port, verify_sig=not args.no_verify, anchor_enabled=args.anchor)
+        verify_sig = resolve_verify_sig(no_verify_flag=args.no_verify)
+        if not verify_sig:
+            sys.stderr.write(json.dumps({
+                "status": "WARNING",
+                "warning": "HMAC signature verification explicitly disabled via --no-verify or "
+                           + ALLOW_UNVERIFIED_SIGNATURES_ENV,
+            }) + "\n")
+            sys.stderr.flush()
+        streamer.launch_ingress_node(interface=args.interface, port=args.port, verify_sig=verify_sig, anchor_enabled=args.anchor)
     elif args.action == "egress":
         stamped_sig = hmac.new(streamer.secret_bytes, msg=args.payload.encode('utf-8'), digestmod=hashlib.sha256).hexdigest()
         transmission_headers = {"X-Payload-Signature-SHA256": stamped_sig}
