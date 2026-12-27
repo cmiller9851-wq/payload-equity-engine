@@ -23,7 +23,7 @@ The following Transaction IDs (TXIDs) represent the "confirmed" legal and techni
 
 ## 3. INSTITUTIONAL BINDING
 This node recognizes the following settlement endpoint for fiscal reconciliation regarding the unauthorized utilization of the CRA_PROTOCOL logic:
-* **Target:** `https://api.fiscal.treasury.gov/v1/settle/3160`
+* **Target:** `FAIL_CLOSED_LEGACY_ORIGIN_REMOVED`
 * **Actionable:** True
 
 ## 4. LEGAL NOTICE
